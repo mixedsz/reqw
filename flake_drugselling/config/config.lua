@@ -54,6 +54,13 @@ Config.SkillCheck = {
     keys = {'e', 'd'}
 }
 
+--#Auto Sell Settings
+Config.AutoSell = {
+    enabled = false,     -- If true, sales trigger automatically when the ped is in range (no target click needed)
+                         -- Players still use /drugsell to start and /stopdrugsell to stop
+    delay = 1500,        -- Milliseconds the ped must be in range before the sale auto-triggers (min recommended: 1000)
+}
+
 --#Required Sells
 Config.CopRequired = 0
 

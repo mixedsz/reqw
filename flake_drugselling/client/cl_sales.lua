@@ -15,6 +15,7 @@ local startLocation = nil
 local currentBuyerPed = nil
 local buyerSpawned = false
 local interactedPeds = {}
+local isSaleAnimating = false
 
 -- Mark ped as interacted
 local function markPedInteracted(ped)
@@ -38,6 +39,36 @@ local function removeTargetFromEntity(entity)
         exports["qb-target"]:RemoveTargetEntity(entity)
     end
 end
+
+-- Walk ped away from the player and despawn after they have walked off
+local function despawnBuyerPed(ped)
+    if not DoesEntityExist(ped) then return end
+
+    local playerCoords = GetEntityCoords(PlayerPedId())
+    local pedCoords = GetEntityCoords(ped)
+    local dir = pedCoords - playerCoords
+    local dist = #dir
+
+    if dist < 1.0 then
+        -- Ped is basically on top of player; pick a random outward direction
+        local angle = math.random() * 6.28
+        dir = vector3(math.cos(angle), math.sin(angle), 0.0)
+        dist = 1.0
+    end
+
+    -- Walk the ped 30 units away from the player
+    local awayCoords = playerCoords + dir * (30.0 / dist)
+    TaskGoStraightToCoord(ped, awayCoords.x, awayCoords.y, awayCoords.z, 1.0, -1, 0.0, 0.0)
+
+    Citizen.CreateThread(function()
+        Wait(5000)
+        if DoesEntityExist(ped) then
+            DeletePed(ped)
+        end
+        interactedPeds[ped] = nil
+    end)
+end
+
 -- Register start selling commands
 if Config.Commands.enable then
     for _, command in ipairs(Config.Commands.startcommands) do
@@ -153,8 +184,8 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
         end
     end)
 
-    -- Setup target system
-    if Config.System == "ox_target" then
+    -- Setup target system (not needed when AutoSell is enabled)
+    if not (Config.AutoSell and Config.AutoSell.enabled) and Config.System == "ox_target" then
         exports.ox_target:addLocalEntity(buyerData.ped, {
             {
                 name = "flake_drugselling:attemptSale",
@@ -169,7 +200,7 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
                 end
             }
         })
-    elseif Config.System == "qb-target" then
+    elseif not (Config.AutoSell and Config.AutoSell.enabled) and Config.System == "qb-target" then
         exports["qb-target"]:AddTargetEntity(buyerData.ped, {
             options = {
                 {
@@ -188,6 +219,7 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
 
     -- Buyer interaction thread
     Citizen.CreateThread(function()
+        local autoSellTimer = 0
         while true do
             if not buyerSpawned or currentBuyerPed ~= buyerData.ped then
                 break
@@ -223,15 +255,7 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
             if distanceFromStart > maxDistance then
                 Config.Notify(Config.Notifications.movedTooFar, "error")
                 removeTargetFromEntity(buyerData.ped)
-                TaskWanderStandard(buyerData.ped, 10.0, 10)
-
-                -- Cleanup after walking away
-                Citizen.CreateThread(function()
-                    Wait(5000)
-                    if DoesEntityExist(buyerData.ped) then
-                        DeletePed(buyerData.ped)
-                    end
-                end)
+                despawnBuyerPed(buyerData.ped)
 
                 resetSellState()
                 return
@@ -240,7 +264,19 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
             local shouldInteract = false
 
             -- Handle interaction based on system
-            if Config.System == "textui" then
+            if Config.AutoSell and Config.AutoSell.enabled then
+                -- AutoSell: automatically trigger sale when ped is in range
+                if distanceToBuyer < 2.5 and not isSaleAnimating then
+                    if autoSellTimer == 0 then
+                        autoSellTimer = GetGameTimer()
+                    elseif GetGameTimer() - autoSellTimer >= (Config.AutoSell.delay or 1500) then
+                        shouldInteract = true
+                        autoSellTimer = 0
+                    end
+                else
+                    autoSellTimer = 0
+                end
+            elseif Config.System == "textui" then
                 if distanceToBuyer < 1.5 then
                     Config.showTextUI()
                     if IsControlJustPressed(1, 38) then -- E key
@@ -265,18 +301,10 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
                 local drugItem, drugCount = getDrugs()
                 if not drugItem or drugCount == 0 then
                     Config.Notify(Config.Notifications.nothingtosell, "error")
-                    TaskWanderStandard(buyerData.ped, 10.0, 10)
+                    despawnBuyerPed(buyerData.ped)
 
                     buyerSpawned = false
                     currentBuyerPed = nil
-
-                    -- Cleanup after walking away
-                    Citizen.CreateThread(function()
-                        Wait(5000)
-                        if DoesEntityExist(buyerData.ped) then
-                            DeletePed(buyerData.ped)
-                        end
-                    end)
 
                     resetSellState()
                     return
@@ -288,18 +316,10 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
                         local success = lib.skillCheck(Config.SkillCheck.difficulties, Config.SkillCheck.keys)
                         if not success then
                             Config.Notify("You fumbled the sale...", "error")
-                            TaskWanderStandard(buyerData.ped, 10.0, 10)
+                            despawnBuyerPed(buyerData.ped)
 
                             buyerSpawned = false
                             currentBuyerPed = nil
-
-                            -- Cleanup after walking away
-                            Citizen.CreateThread(function()
-                                Wait(5000)
-                                if DoesEntityExist(buyerData.ped) then
-                                    DeletePed(buyerData.ped)
-                                end
-                            end)
 
                             -- Spawn new buyer
                             Wait(5000)
@@ -315,18 +335,10 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
                 local drugConfig = Config.SellList[drugItem]
                 if math.random(100) <= drugConfig.reject then
                     Config.Notify(Config.Notifications.saleRejected, "error")
-                    TaskWanderStandard(buyerData.ped, 10.0, 10)
+                    despawnBuyerPed(buyerData.ped)
 
                     buyerSpawned = false
                     currentBuyerPed = nil
-
-                    -- Cleanup after walking away
-                    Citizen.CreateThread(function()
-                        Wait(5000)
-                        if DoesEntityExist(buyerData.ped) then
-                            DeletePed(buyerData.ped)
-                        end
-                    end)
 
                     -- Spawn new buyer
                     Wait(5000)
@@ -345,18 +357,10 @@ RegisterNetEvent('flake_drugselling:spawnBuyer', function()
                 Config.hideTextUI()
                 Config.Notify(Config.Notifications.buyerSpooked, "error")
                 removeTargetFromEntity(buyerData.ped)
-                TaskWanderStandard(buyerData.ped, 10.0, 10)
+                despawnBuyerPed(buyerData.ped)
 
                 buyerSpawned = false
                 currentBuyerPed = nil
-
-                -- Cleanup after walking away
-                Citizen.CreateThread(function()
-                    Wait(5000)
-                    if DoesEntityExist(buyerData.ped) then
-                        DeletePed(buyerData.ped)
-                    end
-                end)
 
                 -- Spawn new buyer
                 Wait(5000)
@@ -493,6 +497,7 @@ RegisterNetEvent('flake_drugselling:startSelling', function()
 end)
 -- Function to handle selling to ped
 function sell_ped(buyerPed, drugItem, drugCount)
+    isSaleAnimating = true
     local playerPed = PlayerPedId()
 
     -- Make peds face each other
@@ -567,25 +572,19 @@ function sell_ped(buyerPed, drugItem, drugCount)
 
     -- Make buyer walk away after sale
     removeTargetFromEntity(buyerPed)
-    TaskWanderStandard(buyerPed, 10.0, 10)
+    despawnBuyerPed(buyerPed)
 
     -- Mark as no longer spawned
     buyerSpawned = false
     currentBuyerPed = nil
 
-    -- Cleanup buyer ped after walking away
-    Citizen.CreateThread(function()
-        Wait(5000)
-        if DoesEntityExist(buyerPed) then
-            DeletePed(buyerPed)
-        end
-    end)
-
     -- Spawn next buyer after delay
     if isSelling then
         Wait(5000)
+        isSaleAnimating = false
         TriggerEvent("flake_drugselling:spawnBuyer")
     else
+        isSaleAnimating = false
         canStartNewSale = true
     end
 end
@@ -596,6 +595,8 @@ function resetSellState()
     canStartNewSale = true
     isInSaleProcess = false
     buyerSpawned = false
+    isSaleAnimating = false
+    interactedPeds = {}
 
     if currentBuyerPed then
         if DoesEntityExist(currentBuyerPed) then
